@@ -200,7 +200,7 @@ class PrivateCaptureFlowTest(unittest.TestCase):
                    "collect_configs": configs, "collect_storage": lambda c: c.data.update(storage={}),
                    "collect_desktop": lambda c: c.data.update(desktop={"hyprland": "synthetic", "theme": "synthetic"})}
         with contextlib.ExitStack() as stack:
-            for name in ("collect_network", "collect_services", "collect_boot", "collect_dev", "collect_docker", "collect_agents"):
+            for name in ("collect_network", "collect_services", "collect_boot", "collect_dev", "collect_docker", "collect_agents", "collect_tuning"):
                 methods[name] = lambda c: None
             for name, method in methods.items():
                 stack.enter_context(patch.object(x.Collector, name, method))

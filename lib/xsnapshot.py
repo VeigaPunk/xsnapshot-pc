@@ -285,6 +285,7 @@ class Collector:
         self.notes: list[str] = []
         self.redaction_total = 0
         self.commands: list[dict[str, Any]] = []
+        self.command_failures: list[dict[str, Any]] = []
         self.packages: dict[str, Any] = {}
         self._output_identity: tuple[int, int] | None = None
 
@@ -336,6 +337,32 @@ class Collector:
         if not self.use_sudo:
             return "[unavailable: root required]"
         return self.run("sudo -n " + cmd, timeout=timeout)
+
+    def probe(self, cmd: str, timeout: int = 30) -> tuple[str, Any]:
+        """Run an inventory probe without shell success-masking.
+
+        The command runs as given (no ``|| true``), so the commands log
+        records its real exit code. Returns ``(output, returncode)`` with the
+        ``[exit N]`` marker :meth:`run` appends on failure stripped, so
+        callers can treat empty output as "unavailable" exactly as before.
+        Failures are collected in ``self.command_failures`` and surfaced in
+        the snapshot notes instead of being silently swallowed.
+        """
+        before = len(self.commands)
+        out = self.run(cmd, timeout=timeout)
+        record = self.commands[-1] if len(self.commands) > before else {}
+        rc = record.get("returncode", 0)
+        if rc != 0:
+            out = re.sub(r"\n?\[exit [^\]]*\]$", "", out).strip()
+            self.command_failures.append({"command": cmd, "returncode": rc})
+        return out, rc
+
+    def sudo_probe(self, cmd: str, timeout: int = 30) -> tuple[str, Any]:
+        if os.geteuid() == 0:
+            return self.probe(cmd, timeout=timeout)
+        if not self.use_sudo:
+            return "[unavailable: root required]", "unavailable"
+        return self.probe("sudo -n " + cmd, timeout=timeout)
 
     def sudo_read_bytes(self, path: Path) -> bytes:
         if os.geteuid() == 0:
@@ -534,11 +561,25 @@ class Collector:
     # -- identity / hardware ----------------------------------------------
     def collect_identity(self) -> None:
         osr = parse_os_release()
-        hostnamectl = self.run("hostnamectl")
+        hostnamectl, hostnamectl_rc = self.probe("hostnamectl")
+        machine = first_nonempty(hostnamectl)
+        if hostnamectl_rc != 0:
+            # hostnamectl needs a running systemd/logind on some images and
+            # exits 1 without output; fall back to /etc/hostname.
+            fallback = ""
+            try:
+                fallback = Path("/etc/hostname").read_text(
+                    encoding="utf-8", errors="replace").strip()
+            except OSError:
+                fallback = ""
+            machine = fallback or socket.gethostname()
+            self.notes.append(
+                f"hostnamectl exited {hostnamectl_rc}; "
+                "fell back to /etc/hostname for the machine description")
         self.data["host"] = {
             "hostname": socket.gethostname(),
             "chassis": "desktop" if "Chassis: desktop" in hostnamectl else "unknown",
-            "machine": first_nonempty(hostnamectl),
+            "machine": machine,
             "kernel": platform.release(),
             "architecture": platform.machine(),
             "os": osr.get("PRETTY_NAME", osr.get("NAME", "unknown")),
@@ -555,12 +596,12 @@ class Collector:
             "kernel": platform.release(),
             "arch": platform.machine(),
         }
-        omarchy_version = self.run("omarchy-version 2>/dev/null || true")
+        omarchy_version, _ = self.probe("omarchy-version 2>/dev/null")
         self.data["omarchy"] = {
             "version": first_nonempty(omarchy_version, "not installed"),
-            "branch": first_nonempty(self.run("omarchy-version-branch 2>/dev/null || true"), ""),
-            "channel": first_nonempty(self.run("omarchy-version-channel 2>/dev/null || true"), ""),
-            "last_package_update": first_nonempty(self.run("omarchy-version-pkgs 2>/dev/null || true"), ""),
+            "branch": first_nonempty(self.probe("omarchy-version-branch 2>/dev/null")[0], ""),
+            "channel": first_nonempty(self.probe("omarchy-version-channel 2>/dev/null")[0], ""),
+            "last_package_update": first_nonempty(self.probe("omarchy-version-pkgs 2>/dev/null")[0], ""),
         }
 
     def collect_hardware(self) -> None:
@@ -608,21 +649,21 @@ class Collector:
                 if len(parts) >= 7:
                     mem_total, mem_used, mem_avail = int(parts[1]), int(parts[2]), int(parts[6])
                 break
-        gpu = self.run(
+        gpu, _ = self.probe(
             "nvidia-smi --query-gpu=name,memory.total,driver_version,power.limit "
-            "--format=csv,noheader 2>/dev/null || true"
+            "--format=csv,noheader 2>/dev/null"
         )
         gpu_name = gpu_mem = gpu_driver = gpu_power = "unknown"
         if gpu and "," in gpu:
             bits = [bit.strip() for bit in gpu.splitlines()[0].split(",")]
             if len(bits) >= 4:
                 gpu_name, gpu_mem, gpu_driver, gpu_power = bits[:4]
-        dmidecode = self.sudo_run(
-            "dmidecode -t system -t baseboard -t bios -t memory 2>/dev/null || true"
+        dmidecode, _ = self.sudo_probe(
+            "dmidecode -t system -t baseboard -t bios -t memory 2>/dev/null"
         )
         dmidecode, redactions = redact_text(dmidecode)
         self.redaction_total += redactions
-        memory_dmi = self.sudo_run("dmidecode -t memory 2>/dev/null || true")
+        memory_dmi, _ = self.sudo_probe("dmidecode -t memory 2>/dev/null")
         memory_dmi, redactions = redact_text(memory_dmi)
         self.redaction_total += redactions
         dimm_lines = [
@@ -633,11 +674,11 @@ class Collector:
         ]
         # Use dmidecode -s for unambiguous section values.  The full dump is
         # still captured below for review.
-        board = self.sudo_run("dmidecode -s baseboard-product-name 2>/dev/null || true").strip() or "unknown"
-        board_version = self.sudo_run("dmidecode -s baseboard-version 2>/dev/null || true").strip() or "unknown"
-        bios = self.sudo_run("dmidecode -s bios-version 2>/dev/null || true").strip() or "unknown"
-        bios_date = self.sudo_run("dmidecode -s bios-release-date 2>/dev/null || true").strip() or "unknown"
-        system_product = self.sudo_run("dmidecode -s system-product-name 2>/dev/null || true").strip() or "unknown"
+        board = self.sudo_probe("dmidecode -s baseboard-product-name 2>/dev/null")[0].strip() or "unknown"
+        board_version = self.sudo_probe("dmidecode -s baseboard-version 2>/dev/null")[0].strip() or "unknown"
+        bios = self.sudo_probe("dmidecode -s bios-version 2>/dev/null")[0].strip() or "unknown"
+        bios_date = self.sudo_probe("dmidecode -s bios-release-date 2>/dev/null")[0].strip() or "unknown"
+        system_product = self.sudo_probe("dmidecode -s system-product-name 2>/dev/null")[0].strip() or "unknown"
         self.data["hardware"] = {
             "cpu": cpu,
             "memory": {
@@ -660,19 +701,34 @@ class Collector:
                 "bios_date": bios_date,
                 "system_product": system_product,
             },
-            "devices": self.run("lspci -nn 2>/dev/null | sed -n '1,120p'"),
-            "usb": self.run("lsusb 2>/dev/null | sed -n '1,80p'"),
+            "devices": "\n".join(self.probe("lspci -nn 2>/dev/null")[0].splitlines()[:120]),
+            "usb": "\n".join(self.probe("lsusb 2>/dev/null")[0].splitlines()[:80]),
         }
+        lsmod, lsmod_rc = self.probe("lsmod")
+        if lsmod_rc != 0:
+            # lsmod can fail in restricted containers (exit 1, no output);
+            # /proc/modules carries the same list.
+            try:
+                module_lines = Path("/proc/modules").read_text(
+                    encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                module_lines = []
+            self.notes.append(
+                f"lsmod exited {lsmod_rc}; "
+                "fell back to /proc/modules for the module count")
+        else:
+            module_lines = lsmod.splitlines()
         self.write_section("system/hardware.txt", [
             ("lscpu", lscpu),
             ("free -h", self.run("free -h")),
             ("DMI (sanitized)", dmidecode),
             ("PCI devices", self.data["hardware"]["devices"]),
             ("USB devices", self.data["hardware"]["usb"]),
-            ("NVIDIA", self.run("nvidia-smi 2>/dev/null || true")),
-            ("Sensors", self.run("sensors 2>/dev/null || true")),
-            ("Vulkan summary", self.run("vulkaninfo --summary 2>/dev/null | sed -n '1,120p' || true")),
-            ("Kernel modules loaded", f"{len(self.run('lsmod').splitlines())} modules"),
+            ("NVIDIA", self.probe("nvidia-smi 2>/dev/null")[0]),
+            ("Sensors", self.probe("sensors 2>/dev/null")[0]),
+            ("Vulkan summary", "\n".join(
+                self.probe("vulkaninfo --summary 2>/dev/null")[0].splitlines()[:120])),
+            ("Kernel modules loaded", f"{len(module_lines)} modules"),
         ], protect_versions=True)
 
     def collect_storage(self) -> None:
@@ -691,13 +747,13 @@ class Collector:
         )
         findmnt, redactions = redact_text(findmnt)
         self.redaction_total += redactions
-        swap = self.run("swapon --show=NAME,TYPE,SIZE,PRIO 2>/dev/null || true")
+        swap = self.probe("swapon --show=NAME,TYPE,SIZE,PRIO 2>/dev/null")[0]
         swap, redactions = redact_text(swap)
         self.redaction_total += redactions
-        zram = self.run("zramctl 2>/dev/null || true")
-        btrfs = self.run("btrfs filesystem usage / 2>/dev/null || true")
-        snapper = self.run("snapper list-configs 2>/dev/null || true")
-        crypt = self.sudo_run("cryptsetup status root 2>/dev/null || true")
+        zram = self.probe("zramctl 2>/dev/null")[0]
+        btrfs = self.probe("btrfs filesystem usage / 2>/dev/null")[0]
+        snapper = self.probe("snapper list-configs 2>/dev/null")[0]
+        crypt = self.sudo_probe("cryptsetup status root 2>/dev/null")[0]
         crypt, redactions = redact_text(crypt)
         self.redaction_total += redactions
         self.data["storage"] = {
@@ -727,18 +783,18 @@ class Collector:
             return None
 
     def collect_network(self) -> None:
-        links = self.run("ip -brief link 2>/dev/null || true")
+        links = self.probe("ip -brief link 2>/dev/null")[0]
         links, redactions = redact_text(links)
         self.redaction_total += redactions
-        routes = self.run("ip route 2>/dev/null || true")
+        routes = self.probe("ip route 2>/dev/null")[0]
         routes = redact_network(routes)
-        ss = self.run("ss -tulpn 2>/dev/null || true")
+        ss = self.probe("ss -tulpn 2>/dev/null")[0]
         ss = redact_network(ss)
-        dns = self.run("resolvectl status 2>/dev/null || true")
+        dns = self.probe("resolvectl status 2>/dev/null")[0]
         dns = redact_network(dns)
-        ufw = self.sudo_run("ufw status verbose 2>/dev/null || true")
+        ufw = self.sudo_probe("ufw status verbose 2>/dev/null")[0]
         ufw = redact_network(ufw)
-        rfkill = self.run("rfkill list 2>/dev/null || true")
+        rfkill = self.probe("rfkill list 2>/dev/null")[0]
         self.data["network"] = {
             "links": links,
             "routes": routes,
@@ -757,21 +813,21 @@ class Collector:
         ])
 
     def collect_services(self) -> None:
-        enabled = self.run(
-            "systemctl list-unit-files --state=enabled --no-pager --no-legend 2>/dev/null || true"
-        )
-        running = self.run(
-            "systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null || true"
-        )
-        timers = self.run("systemctl list-timers --all --no-pager --no-legend 2>/dev/null || true")
-        user_enabled = self.run(
-            "systemctl --user list-unit-files --state=enabled --no-pager --no-legend 2>/dev/null || true"
-        )
-        user_running = self.run(
-            "systemctl --user list-units --type=service --state=running --no-pager --no-legend 2>/dev/null || true"
-        )
-        failed = self.run("systemctl --failed --no-pager --no-legend 2>/dev/null || true")
-        user_failed = self.run("systemctl --user --failed --no-pager --no-legend 2>/dev/null || true")
+        enabled = self.probe(
+            "systemctl list-unit-files --state=enabled --no-pager --no-legend 2>/dev/null"
+        )[0]
+        running = self.probe(
+            "systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null"
+        )[0]
+        timers = self.probe("systemctl list-timers --all --no-pager --no-legend 2>/dev/null")[0]
+        user_enabled = self.probe(
+            "systemctl --user list-unit-files --state=enabled --no-pager --no-legend 2>/dev/null"
+        )[0]
+        user_running = self.probe(
+            "systemctl --user list-units --type=service --state=running --no-pager --no-legend 2>/dev/null"
+        )[0]
+        failed = self.probe("systemctl --failed --no-pager --no-legend 2>/dev/null")[0]
+        user_failed = self.probe("systemctl --user --failed --no-pager --no-legend 2>/dev/null")[0]
         self.data["services"] = {
             "system_enabled": enabled,
             "system_running": running,
@@ -792,21 +848,21 @@ class Collector:
         ], protect_systemd_units=True)
 
     def collect_boot(self) -> None:
-        bootctl = self.run("bootctl status 2>/dev/null || true")
+        bootctl = self.probe("bootctl status 2>/dev/null")[0]
         bootctl, redactions = redact_text(bootctl)
         self.redaction_total += redactions
-        efiboot_raw = self.run("efibootmgr -v 2>/dev/null || true")
+        efiboot_raw = self.probe("efibootmgr -v 2>/dev/null")[0]
         efiboot = "\n".join(
             line for line in efiboot_raw.splitlines()
             if not line.lstrip().startswith(("dp:", "data:"))
         )
         efiboot, redactions = redact_text(efiboot)
         self.redaction_total += redactions
-        secureboot = self.run("mokutil --sb-state 2>/dev/null || true")
+        secureboot = self.probe("mokutil --sb-state 2>/dev/null")[0]
         tpm = self.run(
             "printf 'tpm_version_major='; cat /sys/class/tpm/tpm0/tpm_version_major 2>/dev/null || echo none"
         )
-        cmdline = self.run("cat /proc/cmdline 2>/dev/null || true")
+        cmdline = self.probe("cat /proc/cmdline 2>/dev/null")[0]
         cmdline, redactions = redact_text(cmdline)
         self.redaction_total += redactions
         self.data["boot"] = {
@@ -830,32 +886,60 @@ class Collector:
             "WAYLAND_DISPLAY=%s\\nGDK_SCALE=%s\\n' \"$XDG_CURRENT_DESKTOP\" \"$XDG_SESSION_TYPE\" "
             "\"$DESKTOP_SESSION\" \"$WAYLAND_DISPLAY\" \"$GDK_SCALE\""
         )
-        hypr_version = self.run("hyprctl version 2>/dev/null || true")
-        monitors = self.run("hyprctl monitors 2>/dev/null || true")
+        if not (os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+                or os.environ.get("WAYLAND_DISPLAY")):
+            # No compositor can be running for this session: report the
+            # headless state instead of probing for one and recording a
+            # wall of failed hyprctl calls.
+            self.data["desktop"] = {
+                "env": env,
+                "hyprland": "headless",
+                "headless": True,
+                "monitors": "",
+                "bindings": "",
+                "theme": "unknown",
+                "waybar": "unknown",
+                "locale": "",
+                "time": "",
+                "audio": "",
+            }
+            self.write_section("system/desktop.txt", [
+                ("Status", "headless (neither WAYLAND_DISPLAY nor "
+                           "HYPRLAND_INSTANCE_SIGNATURE is set in the "
+                           "collector environment; compositor probes skipped)"),
+                ("Environment", env),
+            ])
+            return
+        hypr_version, _ = self.probe("hyprctl version 2>/dev/null")
+        monitors, _ = self.probe("hyprctl monitors 2>/dev/null")
         serials = re.findall(r"(?im)^\s*serial:\s*(\S+)", monitors)
         for serial in serials:
             if len(serial) >= 4:
                 monitors = monitors.replace(serial, "<redacted>")
         monitors, redactions = redact_text(monitors)
         self.redaction_total += redactions
-        binds = self.run("hyprctl binds 2>/dev/null || true")
+        binds, _ = self.probe("hyprctl binds 2>/dev/null")
         binds, redactions = redact_text(binds)
         self.redaction_total += redactions
-        devices = self.run("hyprctl devices 2>/dev/null || true")
+        devices, _ = self.probe("hyprctl devices 2>/dev/null")
         for serial in re.findall(r"(?im)^\s*serial:\s*(\S+)", devices):
             if len(serial) >= 4:
                 devices = devices.replace(serial, "<redacted>")
         devices, redactions = redact_text(devices)
         self.redaction_total += redactions
-        waybar = self.run("waybar --version 2>/dev/null || true")
-        theme = self.run("omarchy-theme-current 2>/dev/null || cat ~/.config/omarchy/current/theme.name 2>/dev/null || true")
-        locales = self.run("localectl status 2>/dev/null || true")
-        timedate = self.run("timedatectl 2>/dev/null || true")
-        fonts = self.run(
-            "fc-list : family 2>/dev/null | sort -u | grep -Ei "
-            "'JetBrains|Liberation|Noto|Adwaita|Font Awesome' | sed -n '1,80p' || true"
-        )
-        audio = self.run("wpctl status 2>/dev/null || true")
+        waybar, _ = self.probe("waybar --version 2>/dev/null")
+        theme, _ = self.probe(
+            "omarchy-theme-current 2>/dev/null || "
+            "cat ~/.config/omarchy/current/theme.name 2>/dev/null")
+        locales, _ = self.probe("localectl status 2>/dev/null")
+        timedate, _ = self.probe("timedatectl 2>/dev/null")
+        fc_list, _ = self.probe("fc-list : family 2>/dev/null")
+        fonts = "\n".join([
+            line for line in sorted(set(fc_list.splitlines()))
+            if re.search(r"JetBrains|Liberation|Noto|Adwaita|Font Awesome",
+                         line, re.IGNORECASE)
+        ][:80])
+        audio, _ = self.probe("wpctl status 2>/dev/null")
         audio, redactions = redact_text(audio)
         self.redaction_total += redactions
         self.data["desktop"] = {
@@ -886,45 +970,45 @@ class Collector:
 
     def collect_dev(self) -> None:
         tools = [
-            ("bash", "bash --version 2>&1 | head -n1"),
+            ("bash", "bash --version 2>&1"),
             ("git", "git --version"),
-            ("gh", "gh --version 2>&1 | head -n1"),
-            ("neovim", "nvim --version 2>&1 | head -n1"),
+            ("gh", "gh --version 2>&1"),
+            ("neovim", "nvim --version 2>&1"),
             ("tmux", "tmux -V"),
             ("docker", "docker --version"),
             ("docker-compose", "docker compose version"),
             ("node", "node --version"),
             ("npm", "npm --version"),
             ("bun", "bun --version"),
-            ("deno", "deno --version 2>&1 | head -n1"),
+            ("deno", "deno --version 2>&1"),
             ("python", "python3 --version"),
             ("ruby", "ruby --version"),
             ("rustc", "rustc --version"),
             ("cargo", "cargo --version"),
             ("go", "go version"),
-            ("dotnet", "dotnet --version 2>&1 | head -n1"),
-            ("lua", "lua -v 2>&1 | head -n1"),
-            ("luarocks", "luarocks --version 2>&1 | head -n1"),
-            ("cmake", "cmake --version 2>&1 | head -n1"),
-            ("make", "make --version 2>&1 | head -n1"),
-            ("gcc", "gcc --version 2>&1 | head -n1"),
-            ("clang", "clang --version 2>&1 | head -n1"),
-            ("java", "java -version 2>&1 | head -n1"),
+            ("dotnet", "dotnet --version 2>&1"),
+            ("lua", "lua -v 2>&1"),
+            ("luarocks", "luarocks --version 2>&1"),
+            ("cmake", "cmake --version 2>&1"),
+            ("make", "make --version 2>&1"),
+            ("gcc", "gcc --version 2>&1"),
+            ("clang", "clang --version 2>&1"),
+            ("java", "java -version 2>&1"),
             ("ghidra", "test -d \"$HOME/.local/opt/ghidra_12.1.4_PUBLIC\" && echo present || echo absent"),
-            ("radare2", "radare2 -v 2>&1 | head -n1"),
-            ("rizin", "rizin -v 2>&1 | head -n1"),
-            ("gdb", "gdb --version 2>&1 | head -n1"),
-            ("apktool", "apktool --version 2>&1 | head -n1"),
-            ("binwalk", "binwalk --version 2>&1 | head -n1"),
+            ("radare2", "radare2 -v 2>&1"),
+            ("rizin", "rizin -v 2>&1"),
+            ("gdb", "gdb --version 2>&1"),
+            ("apktool", "apktool --version 2>&1"),
+            ("binwalk", "binwalk --version 2>&1"),
         ]
         rows = []
         for name, cmd in tools:
-            out = self.run(cmd)
+            out, _rc = self.probe(cmd)
             rows.append((name, first_nonempty(out, "not installed")))
-        npm_global, _ = redact_identity(self.run("npm ls -g --depth=0 2>/dev/null || true"))
-        cargo_installed, _ = redact_identity(self.run("cargo install --list 2>/dev/null || true"))
-        pip_user, _ = redact_identity(self.run("python3 -m pip list --user 2>/dev/null || true"))
-        gem_local, _ = redact_identity(self.run("gem list --local 2>/dev/null || true"))
+        npm_global, _ = redact_identity(self.probe("npm ls -g --depth=0 2>/dev/null")[0])
+        cargo_installed, _ = redact_identity(self.probe("cargo install --list 2>/dev/null")[0])
+        pip_user, _ = redact_identity(self.probe("python3 -m pip list --user 2>/dev/null")[0])
+        gem_local, _ = redact_identity(self.probe("gem list --local 2>/dev/null")[0])
         projects = self.run(
             "find \"$HOME/Projects\" -maxdepth 1 -mindepth 1 -type d -printf '%f\\n' 2>/dev/null | sort"
         )
@@ -1135,13 +1219,53 @@ class Collector:
         self.write("system/agents.txt", "\n".join(lines), sanitize=True)
 
     def collect_packages(self) -> None:
-        explicit = sorted(self.run("pacman -Qe 2>/dev/null || true").splitlines())
-        all_pkgs = sorted(self.run("pacman -Q 2>/dev/null || true").splitlines())
-        foreign = sorted(self.run("pacman -Qmq 2>/dev/null || true").splitlines())
-        npm_global, _ = redact_identity(self.run("npm ls -g --depth=0 2>/dev/null || true"))
-        cargo_installed, _ = redact_identity(self.run("cargo install --list 2>/dev/null || true"))
-        pip_user, _ = redact_identity(self.run("python3 -m pip list --user 2>/dev/null || true"))
-        gem_local, _ = redact_identity(self.run("gem list --local 2>/dev/null || true"))
+        # Pick the package probe from the os-release identity: pacman on
+        # Arch, dpkg-query on the Debian family. Probing pacman on Ubuntu
+        # (or dpkg on Arch) reports a misleading 0 packages.
+        osr = parse_os_release()
+        os_id = self.data.get("os", {}).get("id") or osr.get("ID", "unknown")
+        id_like = (osr.get("ID_LIKE", "") or "").split()
+        if os_id in ("ubuntu", "debian") or "debian" in id_like:
+            manager = "dpkg"
+            all_out, _ = self.probe("dpkg-query -W -f='${Package} ${Version}\\n' 2>/dev/null")
+            all_pkgs = sorted(line for line in all_out.splitlines() if line.strip())
+            manual_out, _ = self.probe("apt-mark showmanual 2>/dev/null")
+            explicit = sorted(
+                entry for entry in (
+                    package_version(all_pkgs, name.strip())
+                    for name in manual_out.splitlines() if name.strip()
+                ) if not entry.endswith("(not installed)")
+            )
+            foreign: list[str] = []  # dpkg has no foreign/AUR equivalent
+            sizes_out, _ = self.probe(
+                "dpkg-query -W -f='${Installed-Size} ${Package} ${Version}\\n' 2>/dev/null")
+            sized = []
+            for line in sizes_out.splitlines():
+                parts = line.split(None, 2)
+                if len(parts) == 3 and parts[0].isdigit():
+                    sized.append((int(parts[0]),
+                                  f"{human_bytes(int(parts[0]) * 1024)} {parts[1]} {parts[2]}"))
+            sizes = "\n".join(text for _size, text in
+                              sorted(sized, reverse=True)[:40])
+        else:
+            manager = "pacman"
+            explicit = sorted(self.probe("pacman -Qe 2>/dev/null")[0].splitlines())
+            all_pkgs = sorted(self.probe("pacman -Q 2>/dev/null")[0].splitlines())
+            foreign = sorted(self.probe("pacman -Qmq 2>/dev/null")[0].splitlines())
+            expac_out, _ = self.probe("expac -H M '%m %n %v' $(pacman -Qq) 2>/dev/null")
+            sized_lines = []
+            for line in expac_out.splitlines():
+                parts = line.split(None, 1)
+                try:
+                    sized_lines.append((float(parts[0]), line))
+                except (ValueError, IndexError):
+                    continue
+            sizes = "\n".join(text for _size, text in
+                              sorted(sized_lines, reverse=True)[:40])
+        npm_global, _ = redact_identity(self.probe("npm ls -g --depth=0 2>/dev/null")[0])
+        cargo_installed, _ = redact_identity(self.probe("cargo install --list 2>/dev/null")[0])
+        pip_user, _ = redact_identity(self.probe("python3 -m pip list --user 2>/dev/null")[0])
+        gem_local, _ = redact_identity(self.probe("gem list --local 2>/dev/null")[0])
         self.packages = {
             "explicit": explicit,
             "all": all_pkgs,
@@ -1151,18 +1275,16 @@ class Collector:
             "pip_user": pip_user.splitlines(),
             "gem_local": gem_local.splitlines(),
         }
-        self.write("packages/pacman-explicit.txt", "\n".join(explicit))
-        self.write("packages/pacman-all.txt", "\n".join(all_pkgs))
-        self.write("packages/pacman-foreign.txt", "\n".join(foreign) if foreign else "(none)")
+        self.write(f"packages/{manager}-explicit.txt", "\n".join(explicit))
+        self.write(f"packages/{manager}-all.txt", "\n".join(all_pkgs))
+        self.write(f"packages/{manager}-foreign.txt", "\n".join(foreign) if foreign else "(none)")
         self.write("packages/npm-global.txt", npm_global or "(none)")
         self.write("packages/cargo-installed.txt", cargo_installed or "(none)")
         self.write("packages/pip-user.txt", pip_user or "(none)")
         self.write("packages/gem-local.txt", gem_local or "(none)")
-        sizes = self.run(
-            "expac -H M '%m %n %v' $(pacman -Qq) 2>/dev/null | sort -rn | sed -n '1,40p' || true"
-        )
         self.write("packages/largest-installed.txt", sizes or "(unavailable)")
         self.data["packages"] = {
+            "manager": manager,
             "explicit_count": len(explicit),
             "all_count": len(all_pkgs),
             "foreign_count": len(foreign),
@@ -1171,6 +1293,102 @@ class Collector:
             "all": all_pkgs,
             "largest": sizes.splitlines(),
         }
+
+    def collect_tuning(self) -> None:
+        # Resource and tuning state the inventory previously lacked: memory
+        # headroom, load, the largest resident processes, kernel tuning
+        # values and mount options. Only process names and RSS are recorded
+        # for processes — never command lines, whose arguments can carry
+        # secrets; everything written passes through the section redactor.
+        free_h, _ = self.probe("free -h")
+        meminfo: dict[str, int] = {}
+        try:
+            for line in Path("/proc/meminfo").read_text(
+                    encoding="utf-8", errors="replace").splitlines():
+                key, _, rest = line.partition(":")
+                fields = rest.split()
+                if fields and fields[0].isdigit():
+                    meminfo[key.strip()] = int(fields[0])
+        except OSError:
+            pass
+        memory = {
+            "total": human_bytes(meminfo.get("MemTotal", 0) * 1024),
+            "available": human_bytes(meminfo.get("MemAvailable", 0) * 1024),
+            "swap_total": human_bytes(meminfo.get("SwapTotal", 0) * 1024),
+            "swap_free": human_bytes(meminfo.get("SwapFree", 0) * 1024),
+        }
+        loadavg = ""
+        try:
+            loadavg = Path("/proc/loadavg").read_text(
+                encoding="utf-8", errors="replace").split()[0:3]
+            load_text = " ".join(loadavg)
+        except (OSError, IndexError):
+            loadavg, load_text = [], "unavailable"
+        ps_out, _ = self.probe("ps -eo rss,comm --sort=-rss")
+        top_processes = []
+        for line in ps_out.splitlines()[1:]:
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                top_processes.append({
+                    "name": parts[1].strip(),
+                    "rss": human_bytes(int(parts[0]) * 1024),
+                    "rss_kib": int(parts[0]),
+                })
+            if len(top_processes) >= 15:
+                break
+        sysctl_paths = {
+            "vm.swappiness": "/proc/sys/vm/swappiness",
+            "fs.inotify.max_user_watches": "/proc/sys/fs/inotify/max_user_watches",
+            "net.core.somaxconn": "/proc/sys/net/core/somaxconn",
+            "vm.max_map_count": "/proc/sys/vm/max_map_count",
+            "kernel.threads-max": "/proc/sys/kernel/threads-max",
+        }
+        sysctls: dict[str, str] = {}
+        for name, path in sysctl_paths.items():
+            try:
+                sysctls[name] = Path(path).read_text(
+                    encoding="utf-8", errors="replace").strip()
+            except OSError:
+                sysctls[name] = "unreadable"
+        mounts = []
+        try:
+            mount_lines = Path("/proc/mounts").read_text(
+                encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            mount_lines = []
+        for line in mount_lines:
+            fields = line.split()
+            if len(fields) >= 4 and fields[2] in (
+                    "ext4", "xfs", "btrfs", "overlay", "erofs", "tmpfs",
+                    "vfat", "f2fs", "zfs"):
+                # tmpfs is everywhere in containers; only its main
+                # mounts carry tuning signal.
+                if fields[2] == "tmpfs" and fields[1] not in ("/tmp", "/dev/shm"):
+                    continue
+                mounts.append({
+                    "device": fields[0],
+                    "mountpoint": fields[1],
+                    "fstype": fields[2],
+                    "options": fields[3],
+                })
+        self.data["tuning"] = {
+            "memory": memory,
+            "load_average": loadavg,
+            "top_processes": top_processes,
+            "sysctl": sysctls,
+            "mounts": mounts,
+        }
+        self.write_section("system/tuning.txt", [
+            ("Memory (free -h)", free_h),
+            ("Load average (1/5/15 min)", load_text),
+            ("Top processes by RSS (name and RSS only)",
+             md_table(["Process", "RSS"],
+                      [(p["name"], p["rss"]) for p in top_processes])),
+            ("Sysctl", "\n".join(f"{k} = {v}" for k, v in sysctls.items())),
+            ("Mount options", "\n".join(
+                f"{m['device']} on {m['mountpoint']} type {m['fstype']} "
+                f"({m['options']})" for m in mounts) or "none observed"),
+        ])
 
     # -- configuration copies ---------------------------------------------
     def collect_configs(self) -> None:
@@ -1326,7 +1544,7 @@ class Collector:
         for src in sorted(Path("/etc/systemd/network").glob("*.network")):
             self.copy_file(src, f"etc/systemd/network/{src.name}")
         sudoers_list = self.sudo_run(
-            "find /etc/sudoers.d -maxdepth 1 -type f -printf '%f\\n' 2>/dev/null || true"
+            "find /etc/sudoers.d -maxdepth 1 -type f -printf '%f\\n' 2>/dev/null"
         )
         if sudoers_list and not sudoers_list.startswith("["):
             for name in sorted(sudoers_list.splitlines()):
@@ -1399,6 +1617,8 @@ class Collector:
         host = self.data["host"]
         hw = self.data["hardware"]
         pkg = self.data["packages"]
+        manager = pkg.get("manager", "pacman")
+        foreign_label = "Foreign/AUR" if manager == "pacman" else "Foreign"
         areas = self.data.get("config_footprint", {})
         area_rows = [
             (area, info["files"], human_bytes(info["bytes"]))
@@ -1449,7 +1669,7 @@ The snapshot was produced by `xsnapshot collect`. The collector:
 | Omarchy | {self.data['omarchy']['version']} ({self.data['omarchy']['branch']}/{self.data['omarchy']['channel']}) |
 | Desktop | {first_nonempty(self.data['desktop']['hyprland'], 'Hyprland')} |
 | Theme | {self.data['desktop']['theme']} |
-| Pacman packages | {pkg['all_count']} total / {pkg['explicit_count']} explicit / {pkg['foreign_count']} foreign |
+| {manager.capitalize()} packages | {pkg['all_count']} total / {pkg['explicit_count']} explicit / {pkg['foreign_count']} foreign |
 | Config files captured | {len(self.config_index)} |
 | Redactions applied | {self.redaction_total} |
 
@@ -1459,9 +1679,9 @@ The snapshot was produced by `xsnapshot collect`. The collector:
 
 ## Package inventory
 
-- Full explicit package set: `packages/pacman-explicit.txt`
-- Full installed package set: `packages/pacman-all.txt`
-- Foreign/AUR package set: `packages/pacman-foreign.txt`
+- Full explicit package set: `packages/{manager}-explicit.txt`
+- Full installed package set: `packages/{manager}-all.txt`
+- {foreign_label} package set: `packages/{manager}-foreign.txt`
 - npm globals: `packages/npm-global.txt`
 - Cargo installs: `packages/cargo-installed.txt`
 - pip user packages: `packages/pip-user.txt`
@@ -1473,7 +1693,9 @@ The snapshot was produced by `xsnapshot collect`. The collector:
 - **Captured:** hardware, firmware, boot chain, storage, encryption, package
   sets, services, network posture, firewall, desktop/compositor settings,
   shell and prompt, terminal and tmux, editor, theme, fonts, audio devices,
-  developer tool versions, global language packages, containers, agent tool
+  developer tool versions, global language packages, resource tuning
+  (memory, load, top processes by RSS, sysctl values, mount options),
+  containers, agent tool
   configuration, and allow-listed dotfiles.
 - **Not captured:** file contents outside the allow-list; browser profiles,
   cookies, history, local storage; SSH/GPG private keys; password-manager
@@ -1522,7 +1744,13 @@ file in the snapshot except itself.
         self.collect_docker()
         self.collect_agents()
         self.collect_packages()
+        self.collect_tuning()
         self.collect_configs()
+        if self.command_failures:
+            self.notes.append(
+                f"{len(self.command_failures)} inventory commands exited "
+                "non-zero; their real exit codes are in the commands log")
+        self.data["command_failures"] = self.command_failures
         self.data["privacy"] = {
             "policy": "allow-list plus redaction; secrets and unique identifiers excluded",
             "excluded": [
@@ -1584,11 +1812,11 @@ def preflight_report() -> dict[str, Any]:
     }
     tools = {name: shutil.which(name, path=os.defpath) is not None for name in (
         "lscpu", "free", "lspci", "lsusb", "lsblk", "findmnt", "ip", "systemctl",
-        "pacman", "npm", "cargo", "hyprctl", "wpctl", "docker",
+        "pacman", "dpkg-query", "npm", "cargo", "hyprctl", "wpctl", "docker",
     )}
     warnings = []
-    if not tools["pacman"]:
-        warnings.append("Pacman is absent from the system search path. Arch package inventory will be incomplete; other package managers are not substituted.")
+    if not tools["pacman"] and not tools["dpkg-query"]:
+        warnings.append("Neither pacman nor dpkg-query is on the system search path. Package inventory will be incomplete; no other package manager is substituted.")
     if not all(tools.values()):
         warnings.append("Some optional inventory tools are absent from the system search path. Missing tool output is not evidence of missing hardware or software.")
     if hasattr(os, "geteuid") and os.geteuid() == 0:
